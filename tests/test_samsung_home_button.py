@@ -72,7 +72,7 @@ class HomeButtonTests(unittest.TestCase):
         tv, ns = make()
 
         async def _front():
-            tv.connected, tv.power = False, "standby"
+            tv.power = "standby"
             return None
         tv._front = _front
         self.assertEqual(run(tv, ns), "off")
