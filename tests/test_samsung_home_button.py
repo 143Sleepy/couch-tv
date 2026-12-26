@@ -155,12 +155,93 @@ class AppClosedTests(unittest.TestCase):
         self.show(None, 3)
         self.assertEqual(self.tv.opened, [])
 
+    def test_app_closed_soon_after_the_bridge_opened_it(self):
+        self.show(self.tv.app_id)
+        self.tv._launch_until = samsung.time.monotonic() + 60
+        self.show(NETFLIX)
+        self.show(None, 3)
+        self.assertEqual(self.tv.opened, [])     # still inside the launch wait
+        self.tv._launch_until = 0.0
+        self.steps(1)
+        self.assertEqual(len(self.tv.opened), 1)
+
+    def test_a_missed_device_answer_does_not_forget_the_app(self):
+        self.show(self.tv.app_id)
+        self.show(NETFLIX)
+        self.tv.connected = False
+        self.steps(2)
+        self.tv.connected = True
+        self.show(None, 1)
+        self.assertEqual(len(self.tv.opened), 1)
+
+    def test_app_the_bridge_opened_is_watched_without_seeing_couch_tv_first(self):
+        self.tv._seek_until = samsung.time.monotonic() + 30   # what _launch_tizen sets
+        self.show(YOUTUBE)
+        self.show(None, 1)
+        self.assertEqual(len(self.tv.opened), 1)
+
     def test_off_by_default(self):
         self.tv.home_button = False
         self.show(self.tv.app_id)
         self.show(NETFLIX)
         self.show(None, 3)
         self.assertEqual(self.tv.opened, [])
+
+
+class SlowTVTests(unittest.TestCase):
+    """A 2020 TV (Tizen 5.5) takes over a second for each read and does them one at a time."""
+
+    def test_one_request_at_a_time(self):
+        tv, _ = make()
+        now, most = 0, 0
+
+        async def slow(path, timeout):
+            nonlocal now, most
+            now += 1
+            most = max(most, now)
+            await asyncio.sleep(0.001)
+            now -= 1
+            return {}
+        tv._get_json_now = slow
+
+        async def go():
+            await asyncio.gather(*(tv._get_json("/x") for _ in range(5)))
+        asyncio.run(go())
+        self.assertEqual(most, 1)
+
+    def test_app_scan_does_not_hold_up_the_caller(self):
+        tv, _ = make()
+
+        async def go():
+            gate = asyncio.Event()
+
+            async def wait(path, timeout=5):
+                await gate.wait()
+                return {"id": "x"}
+            tv._get_json = wait
+            await asyncio.wait_for(tv.refresh_installed(), 1)
+            self.assertEqual(tv.ids, {})
+            gate.set()
+            await tv._scan
+            self.assertIn(tv.app_id, tv.ids)
+        asyncio.run(go())
+
+    def test_opening_late_is_not_launched_again(self):
+        tv, ns = make()
+        launches, looks = [], []
+
+        async def launch(tid, meta=""):
+            launches.append(tid)
+            return "rest"
+
+        async def front():
+            looks.append(1)
+            return tv.app_id if len(looks) >= 3 else None
+        tv._launch_tizen, tv._front = launch, front
+        with patch.object(samsung.asyncio, "sleep", ns):
+            asyncio.run(samsung.SamsungTV._open_couch(tv, "test"))
+        self.assertEqual(launches, [tv.app_id])
+        self.assertEqual(tv._following, tv.app_id)
 
 
 if __name__ == "__main__":

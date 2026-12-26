@@ -154,6 +154,11 @@ class SamsungTV:
         self._went_off_at = None        # monotonic time the TV last stopped being "on"
         self.ids = {}               # Tizen id -> android-style package, for what is installed
         self._ids_checked = 0.0
+        self._scan = None           # the task reading which apps are installed
+        # One request at a time on port 8001. A 2020 TV (Tizen 5.5) takes 1.3 seconds for each
+        # application read and does them one after the other: three at once ran past the timeout, so
+        # couch-tv looked closed when it was open, and the 30 of refresh_installed froze it for 25 s.
+        self._rest = asyncio.Lock()
         self._vol = {}
         self._listeners = set()
         self._session = None
@@ -247,7 +252,11 @@ class SamsungTV:
             self.ip = self.ip or self.fallback_ip
         return self.ip
 
-    async def _get_json(self, path, timeout=3):
+    async def _get_json(self, path, timeout=5):
+        async with self._rest:   # the timeout starts when it is this request's turn
+            return await self._get_json_now(path, timeout)
+
+    async def _get_json_now(self, path, timeout):
         s = await self._http()
         async with s.get(f"http://{self.ip}:8001{path}", timeout=aiohttp.ClientTimeout(total=timeout)) as r:
             if r.status == 404:
@@ -257,7 +266,7 @@ class SamsungTV:
     async def _read_device(self):
         was = self.power
         try:
-            j = await self._get_json("/api/v2/", timeout=2)
+            j = await self._get_json("/api/v2/", timeout=4)
             dev = (j or {}).get("device") or {}
             self._last_dev = dev
             self.frame = str(dev.get("FrameTVSupport")).lower() == "true"
@@ -311,24 +320,37 @@ class SamsungTV:
 
     async def refresh_installed(self, force=False):
         """Which catalogue apps are on the TV: asks the TV about each known id (Samsung removed the
-        call that listed them all). Every 30 minutes, about 30 quick requests."""
-        if not force and time.time() - self._ids_checked < 1800 and self.ids:
-            return self.ids
+        call that listed them all). Every 30 minutes, about 30 quick requests, in the background."""
+        if force or not self.ids or time.time() - self._ids_checked >= 1800:
+            if self._scan is None or self._scan.done():
+                self._scan = asyncio.create_task(self._scan_installed())
+            if force:
+                await self._scan
+        return self.ids
+
+    async def _scan_installed(self):
         found = {}
-        jobs = [(tid, app["package"]) for app in apps.APPS for tid in (apps.TIZEN.get(app["id"]) or {}).get("ids", [])]
-        jobs.append((self.app_id, HOME_PACKAGE))
-        results = await asyncio.gather(*(self._app_state(tid) for tid, _ in jobs))
-        for (tid, pkg), res in zip(jobs, results):
+        jobs = [(self.app_id, HOME_PACKAGE)]
+        jobs += [(tid, app["package"]) for app in apps.APPS for tid in (apps.TIZEN.get(app["id"]) or {}).get("ids", [])]
+        for tid, pkg in jobs:
+            if not self.connected:
+                return   # it went off: keep the list there was
+            try:
+                res = await self._get_json(f"/api/v2/applications/{quote(tid)}")
+            except Exception:
+                res = {"id": tid} if tid in self.ids else None   # no answer is not "removed"
             if res and res.get("id"):
                 found[tid] = pkg
         if found:
             self.ids, self._ids_checked = found, time.time()
-        return self.ids
 
     async def _read_visible(self):
-        ids = list(self.ids) or [self.app_id]
-        results = await asyncio.gather(*(self._app_state(t) for t in ids))
-        return next((t for t, r in zip(ids, results) if r and r.get("visible")), None)
+        # one after the other, couch-tv and the last app seen first, and stop at the one on screen
+        first = [self.app_id] + ([self.visible] if self.visible in self.ids else [])
+        for tid in dict.fromkeys(first + list(self.ids)):
+            if ((await self._app_state(tid)) or {}).get("visible"):
+                return tid
+        return None
 
     async def _front(self):
         """Ask which app is on screen, now. One request per installed app, so only when something
@@ -480,6 +502,8 @@ class SamsungTV:
         if now - self._left_at < 5:
             return "again"
         self._left_at = now
+        if now < self._launch_until:
+            return "launch"   # the bridge is opening another app, which a slow TV does not show yet
         if now < self._left_ok_until:
             self._note("Home pressed, left alone (a phone key sent the TV away)")
             return "phone"
@@ -493,22 +517,30 @@ class SamsungTV:
         await self._open_couch("Home pressed")
         return "reopened"
 
-    async def _front_sure(self):
+    async def _front_sure(self, skip=None):
         """(sure, id): like _front, but a read that failed counts as not knowing, never as "nothing is
         on screen". A slow TV misses reads, and couch-tv must not open over a show for that."""
-        ids = list(self.ids) or [self.app_id]
-        results = await asyncio.gather(*(self._app_state(t) for t in ids))
-        front = next((t for t, r in zip(ids, results) if r and r.get("visible")), None)
-        return bool(front) or all(r is not None for r in results), front
+        sure = True
+        for tid in dict.fromkeys([self.app_id] + list(self.ids)):
+            if tid == skip:
+                continue
+            r = await self._app_state(tid)
+            if r is None:
+                sure = False
+            elif r.get("visible"):
+                return True, tid
+        return sure, None
 
     async def _follow(self):
         """One step, every 2 seconds, of bringing couch-tv back when an app closes ("home_button").
         The couch-tv app cannot tell the bridge about this: it is already in the background when
         the app it opened closes. Reads one app per step (never all of them on a timer, #53) and
         all of them only at a change. An app the bridge does not know is left alone."""
-        if not self.home_button or not self.is_on:
+        if not self.home_button or self.is_on is False:
             self._following, self._seek_until = None, 0.0
             return
+        if not self.is_on:
+            return   # one missed answer: not a sign that the TV went off
         now = time.monotonic()
         if self._following is None and now < self._seek_until:
             _, front = await self._front_sure()
@@ -529,9 +561,12 @@ class SamsungTV:
             self._seek_until = now + 20   # an app is opening, or Home was pressed (left_app has that)
             return
         # An app closed. Twice nothing on screen, so that one app giving way to another is not it.
-        for _ in range(2):
+        closed = time.monotonic()
+        for look in range(2):
+            if look and time.monotonic() - closed > 2.5:
+                break   # a slow TV: the first look already took as long as two
             await asyncio.sleep(1.2)
-            sure, front = await self._front_sure()
+            sure, front = await self._front_sure(skip=watched)
             if front:
                 self._following = front
                 return
@@ -550,7 +585,7 @@ class SamsungTV:
         wakes or a Frame leaves Art Mode it can refuse the launch, or drop off the network for a
         moment. Seen on a 2021 Frame on 20 Nov 2026: one try failed with "not answering on the
         network" and the hook gave up, leaving Samsung's screen. So it tries three times."""
-        last = None
+        last, began = None, time.monotonic()
         for attempt in range(3):
             if attempt:
                 await asyncio.sleep(3)
@@ -563,10 +598,13 @@ class SamsungTV:
                     return
             try:
                 how = await self._launch_tizen(self.app_id)
-                await asyncio.sleep(3)
-                if await self._front() == self.app_id:
-                    self._note(f"{why}, opened couch-tv ({how}{', try %d' % (attempt + 1) if attempt else ''})")
-                    return
+                for _ in range(4):   # a slow TV shows it 6 to 8 seconds after the call
+                    await asyncio.sleep(1.5)
+                    if await self._front() == self.app_id:
+                        self._following = self.app_id   # _follow need not see it first
+                        self._note(f"{why}, opened couch-tv ({how}{', try %d' % (attempt + 1) if attempt else ''}) "
+                                   f"after {time.monotonic() - began:.0f} s")
+                        return
                 last = f"asked it to open couch-tv ({how}) but it is not on screen"
             except Exception as e:
                 last = f"could not open couch-tv: {e}"
@@ -739,19 +777,23 @@ class SamsungTV:
         self.quiet_until = time.monotonic() + 20
         if tizen_id != self.app_id:
             self._launch_until = time.monotonic() + 12
+            if self._following is None:
+                self._seek_until = time.monotonic() + 30   # _follow: watch it once it shows
         # Retry: just after the TV comes on, the first call can fail with "Server disconnected"
         # (a kept-alive connection from before standby, or the REST server still starting).
         for attempt in range(3):
+            if tizen_id != self.app_id:
+                self._launch_until = time.monotonic() + 12   # counted from the last try
             try:
                 s = await self._http()
-                async with s.post(f"http://{self.ip}:8001/api/v2/applications/{quote(tizen_id)}",
-                                  timeout=aiohttp.ClientTimeout(total=5)) as r:
+                async with self._rest, s.post(f"http://{self.ip}:8001/api/v2/applications/{quote(tizen_id)}",
+                                              timeout=aiohttp.ClientTimeout(total=10)) as r:
                     if r.status == 200 and (await r.text()).strip() == "true":
                         return "rest"
                     break   # the TV answered and said no: go to the fallback
             except Exception as e:
                 self.log.info("REST launch of %s failed (try %d): %s", tizen_id, attempt + 1, e)
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(0 if attempt == 0 and isinstance(e, aiohttp.ServerDisconnectedError) else 1.0)
         await self._send({"method": "ms.channel.emit", "params": {
             "event": "ed.apps.launch", "to": "host",
             "data": {"appId": tizen_id, "action_type": "DEEP_LINK", "metaTag": meta}}})
