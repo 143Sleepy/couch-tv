@@ -56,6 +56,12 @@ def web_ignore(release=False):
 
     def ignore(folder, names):
         out = set(by_pattern(folder, names))
+        if not release and (config.HOME or {}).get("hi_res") is False:   # as lg/build.py: the 4K copies are never shown
+            out.update(n for n in names if "@2x." in n)
+            # small TV storage: also no moving backgrounds (bg-video.js) or sample widget pictures
+            out.update(n for n in names if n.startswith("loop-"))
+            if os.path.abspath(folder) == os.path.abspath(WEB):
+                out.add("demo")
         here = os.path.abspath(folder)
         if here == os.path.abspath(WEB) and "loop" in names:
             out.add("loop")

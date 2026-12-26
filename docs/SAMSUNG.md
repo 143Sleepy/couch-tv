@@ -303,6 +303,13 @@ Add `"home_button": true` to the TV in `config.json` and restart the bridge. The
    from the phone, say), it leaves the TV alone. Keys sent from the phone that leave on purpose
    (Source, Tools, Exit, Smart Hub and similar) also win for 15 seconds.
 
+It also covers an app you close: while an app opened after Couch TV is on screen, the bridge asks
+the TV every 2 seconds whether that one app is still there. When it closes (Back out of it, or Exit)
+and nothing else is on screen, Couch TV opens again, in about 5 seconds, or 15 to 20 on a slow TV (a
+2020 Full HD model on Tizen 5.5 takes 1.3 seconds for every question). An app the bridge does not know
+(not in `bridge/apps.py`) is left alone. Home pressed over an app may not count: on that 2020 TV the
+app stayed "on screen" as far as the TV says, so the bridge cannot see it.
+
 What to expect: Samsung's bar flashes on screen for a second or two before Couch TV comes back.
 It is not instant, and without the bridge running nothing brings it back.
 
