@@ -52,6 +52,7 @@ VISIBLE_FRESH = 30
 GONE_MEANS_OFF = 120
 
 # Keys sent from the phone that take the TV away from couch-tv on purpose.
+CONSOLE_SETTLE = 12   # seconds a PlayStation gets to say it is on after the TV left couch-tv
 LEAVE_KEYS = {"KEY_HOME", "KEY_SOURCE", "KEY_TV", "KEY_HDMI", "KEY_EXIT", "KEY_MENU", "KEY_TOOLS",
               "KEY_CH_LIST", "KEY_GUIDE", "KEY_POWER"}
 
@@ -139,6 +140,7 @@ class SamsungTV:
         ids = cfg.get("playstations")
         self.playstations = [str(i) for i in ids if i] if isinstance(ids, list) else []
         self._console_on_at = -3600.0   # when one last said it was on
+        self._console_asked = -3600.0
         self.remote_name = cfg.get("remote_name") or config.CLIENT_NAME
         self.token_file = os.path.join(config.DATA, f"samsung-{self.id}-token.txt")
         # Paired means the TV has said Allow once (a token is kept). Keys need it; the rest does not.
@@ -467,6 +469,10 @@ class SamsungTV:
                 if after != before:
                     self._changed()
                 await self._follow()
+                # Kept fresh during a long game, so that one missed answer at the end is not "off".
+                if (self.playstations and self.is_on and (self.home_button or self.open_on_power_on)
+                        and not self._opening and time.monotonic() - self._console_asked > 120):
+                    await self._console_on()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -531,7 +537,7 @@ class SamsungTV:
         if front:
             self._note(f"Home pressed, {self._package_of(front)} is on screen, left alone")
             return "app"
-        await self._open_couch("Home pressed")
+        await self._open_couch("Home pressed", settle=CONSOLE_SETTLE)
         return "reopened"
 
     async def _front_sure(self, skip=None):
@@ -603,22 +609,34 @@ class SamsungTV:
         if not self.playstations:
             return False
         on = await playstation.awake(self.playstations, self.ip)
-        now = time.monotonic()
+        now = self._console_asked = time.monotonic()
         if on:
             self._console_on_at = now
         elif on is False:
             self._console_on_at = -3600.0
         return on or (on is None and now - self._console_on_at < 600)
 
-    async def _open_couch(self, why="TV came on"):
-        """Bring couch-tv up without being asked: one at a time, and never over a PlayStation."""
+    async def _open_couch(self, why="TV came on", settle=0):
+        """Bring couch-tv up without being asked: one at a time, and never over a PlayStation.
+        settle: seconds to keep asking first. The PS button switches the TV to HDMI at once, while
+        the console can still say rest mode, or nothing, as it starts."""
         if self._opening:
             return
         self._opening, self._left_again = True, False
         try:
-            if await self._console_on():
-                self._note(f"{why}, left alone (a PlayStation is on)")
-                return
+            until = time.monotonic() + settle
+            while True:
+                if await self._console_on():
+                    self._note(f"{why}, left alone (a PlayStation is on)")
+                    return
+                if not self.playstations or time.monotonic() >= until:
+                    break
+                await asyncio.sleep(3)
+            if self.playstations:   # asking took a moment: look again before covering anything
+                front = await self._front()
+                if front:
+                    self._note(f"{why}, {self._package_of(front)} is on screen, left alone")
+                    return
             await self._bring_up(why)
         finally:
             self._opening = False
@@ -634,6 +652,9 @@ class SamsungTV:
                 await asyncio.sleep(3)
                 if self._left_again:
                     self._note(f"{why}, couch-tv came up and was left again, left alone")
+                    return
+                if await self._console_on():
+                    self._note(f"{why}, left alone (a PlayStation is on)")
                     return
                 front = await self._front()
                 if front == self.app_id:

@@ -28,7 +28,7 @@ def make(home_button=True, front=None, on=True):
     async def _front():
         return front
 
-    async def _open_couch(why="TV came on"):
+    async def _open_couch(why="TV came on", settle=0):
         opened.append(why)
     tv._front, tv._open_couch = _front, _open_couch
 
@@ -233,7 +233,7 @@ class HdmiTests(unittest.TestCase):
     def go(self, coro):
         async def nosleep(_):
             return None
-        with patch.object(samsung.asyncio, "sleep", nosleep), patch.object(samsung.playstation, "awake", self.ask):
+        with patch.object(samsung, "CONSOLE_SETTLE", 0.02), patch.object(samsung.asyncio, "sleep", nosleep), patch.object(samsung.playstation, "awake", self.ask):
             return asyncio.run(coro)
 
     def test_a_playstation_that_is_on_is_left_alone(self):
@@ -254,6 +254,26 @@ class HdmiTests(unittest.TestCase):
         tv = self.tv(console=True)
         self.go(tv._open_couch("test"))
         self.answer = "silent"
+        self.go(tv._open_couch("test"))
+        self.assertEqual(self.launched, [])
+
+    def test_a_playstation_still_starting_up_is_waited_for(self):
+        tv, asked = self.tv(console=False), []
+
+        async def ask(ids, near):
+            asked.append(1)
+            return len(asked) >= 3      # rest mode twice, then on
+        self.ask = ask
+        self.go(tv.left_app())
+        self.assertEqual(self.launched, [])
+
+    def test_an_app_opened_while_asking_is_left_alone(self):
+        tv = self.tv(console=False)
+
+        async def ask(ids, near):
+            self.front = NETFLIX
+            return False
+        self.ask = ask
         self.go(tv._open_couch("test"))
         self.assertEqual(self.launched, [])
 
