@@ -192,8 +192,19 @@ class AppClosedTests(unittest.TestCase):
         self.assertEqual(len(self.tv.opened), 1)
 
     def test_app_the_bridge_opened_is_watched_without_seeing_couch_tv_first(self):
-        self.tv._seek_until = samsung.time.monotonic() + 30   # what _launch_tizen sets
+        class Yes:
+            status = 200
+            async def text(self): return "true"
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+
+        async def http():
+            return type("S", (), {"post": lambda *a, **k: Yes()})()
+        self.tv._http = http
+        self.on_screen = None
+        asyncio.run(self.tv._launch_tizen(YOUTUBE))
         self.show(YOUTUBE)
+        self.tv._launch_until = samsung.time.monotonic() - 1
         self.show(None, 1)
         self.assertEqual(len(self.tv.opened), 1)
 
@@ -247,25 +258,30 @@ class HdmiTests(unittest.TestCase):
         self.go(tv.left_app())
         self.assertEqual(self.launched, [tv.app_id])
 
-    def test_a_silent_playstation_counts_as_on_only_after_it_was(self):
+    def test_a_silent_playstation_counts_as_on_only_when_it_answered_lately(self):
         tv = self.tv(console="silent")
         self.go(tv._open_couch("test"))
-        self.assertEqual(len(self.launched), 1)
-        tv = self.tv(console=True)
-        self.go(tv._open_couch("test"))
-        self.answer = "silent"
-        self.go(tv._open_couch("test"))
-        self.assertEqual(self.launched, [])
+        self.assertEqual(len(self.launched), 1)     # never heard: fully off, or not there
+        for before in (True, False):                # a game, or rest mode: silent means waking up
+            tv = self.tv(console=before)
+            self.go(tv._console_on())
+            self.answer = "silent"
+            self.go(tv._hook())
+            self.assertEqual(self.launched, [], before)
+            tv._console_heard_at -= 700
+            self.go(tv._open_couch("test"))
+            self.assertEqual(len(self.launched), 1)
 
     def test_a_playstation_still_starting_up_is_waited_for(self):
         tv, asked = self.tv(console=False), []
 
         async def ask(ids, near):
             asked.append(1)
-            return len(asked) >= 3      # rest mode twice, then on
+            return True if len(asked) >= 3 else None    # silent twice (it was fully off), then on
         self.ask = ask
         for way in (tv.left_app, tv._hook, lambda: tv._open_couch("Netflix closed")):
             asked.clear()
+            tv._console_heard_at = -3600.0
             self.go(way())
             self.assertEqual(self.launched, [])
 

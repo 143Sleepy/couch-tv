@@ -52,7 +52,7 @@ VISIBLE_FRESH = 30
 GONE_MEANS_OFF = 120
 
 # Keys sent from the phone that take the TV away from couch-tv on purpose.
-CONSOLE_SETTLE = 12   # seconds a PlayStation gets to say it is on before couch-tv opens by itself
+CONSOLE_SETTLE = 12   # seconds a silent PlayStation gets to say it is on before couch-tv opens by itself
 LEAVE_KEYS = {"KEY_HOME", "KEY_SOURCE", "KEY_TV", "KEY_HDMI", "KEY_EXIT", "KEY_MENU", "KEY_TOOLS",
               "KEY_CH_LIST", "KEY_GUIDE", "KEY_POWER"}
 
@@ -139,7 +139,7 @@ class SamsungTV:
         # is on (playstation.py). The TV cannot say that an HDMI input is on screen.
         ids = cfg.get("playstations")
         self.playstations = [str(i) for i in ids if i] if isinstance(ids, list) else []
-        self._console_on_at = -3600.0   # when one last said it was on
+        self._console_heard_at = -3600.0   # when they last answered, on or in rest mode
         self._console_asked = -3600.0
         self.remote_name = cfg.get("remote_name") or config.CLIENT_NAME
         self.token_file = os.path.join(config.DATA, f"samsung-{self.id}-token.txt")
@@ -469,8 +469,8 @@ class SamsungTV:
                 if after != before:
                     self._changed()
                 await self._follow()
-                # Kept fresh during a long game, so that one missed answer at the end is not "off".
-                if (self.playstations and self.is_on and (self.home_button or self.open_on_power_on)
+                # Kept fresh, also while the TV is off: the PS button can switch the TV on.
+                if (self.playstations and (self.home_button or self.open_on_power_on)
                         and not self._opening and time.monotonic() - self._console_asked > 120):
                     await self._console_on()
             except asyncio.CancelledError:
@@ -604,22 +604,22 @@ class SamsungTV:
         await self._open_couch(f"{self._package_of(watched)} closed")
 
     async def _console_on(self):
-        """Is a PlayStation of this TV on? One that was on in the last 10 minutes and does not answer
-        now counts as on: not knowing must not take the screen from a game."""
+        """Is a PlayStation of this TV on? One that answered in the last 10 minutes and is silent now
+        counts as on. A PS5 in rest mode answers every time (900 of 900, 26 Dec 2026) and goes silent
+        for about 14 seconds as it wakes, while the TV has already switched to it."""
         if not self.playstations:
             return False
         on = await playstation.awake(self.playstations, self.ip)
         now = self._console_asked = time.monotonic()
-        if on:
-            self._console_on_at = now
-        elif on is False:
-            self._console_on_at = -3600.0
-        return on or (on is None and now - self._console_on_at < 600)
+        if on is not None:
+            self._console_heard_at = now
+            return on
+        return now - self._console_heard_at < 600
 
     async def _open_couch(self, why="TV came on"):
         """Bring couch-tv up without being asked: one at a time, and never over a PlayStation.
-        With a PlayStation it keeps asking for CONSOLE_SETTLE seconds first. The PS button switches the
-        TV to HDMI (or on) at once, while the console can still say rest mode, or nothing, as it starts."""
+        A PlayStation that answers "rest mode" is not waking (it is silent then), so that needs no
+        wait. One that was never heard could be starting from fully off: ask for CONSOLE_SETTLE seconds."""
         if self._opening:
             return
         self._opening, self._left_again = True, False
@@ -629,7 +629,8 @@ class SamsungTV:
                 if await self._console_on():
                     self._note(f"{why}, left alone (a PlayStation is on)")
                     return
-                if not self.playstations or time.monotonic() >= until:
+                resting = self._console_heard_at >= self._console_asked
+                if not self.playstations or resting or time.monotonic() >= until:
                     break
                 await asyncio.sleep(3)
             if self.playstations:   # asking took a moment: look again before covering anything
