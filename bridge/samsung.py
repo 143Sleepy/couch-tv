@@ -34,6 +34,7 @@ from urllib.parse import quote
 import aiohttp
 
 import apps
+import playstation
 import config
 import messages
 from tv import TVUnavailable
@@ -130,6 +131,14 @@ class SamsungTV:
         self._following = None      # the Tizen id being watched, None for none
         self._seek_until = 0.0      # couch-tv just gave way: look for the app that took over until then
         self._launch_until = 0.0    # the bridge just opened an app: an empty screen is it loading
+        self._opening = False       # _open_couch is at work
+        self._opened_at = -900.0    # when it last brought couch-tv up by itself
+        self._left_again = False    # couch-tv was left while _open_couch was still at work
+        # PlayStations on this TV's HDMI inputs, by host id: couch-tv never opens by itself while one
+        # is on (playstation.py). The TV cannot say that an HDMI input is on screen.
+        ids = cfg.get("playstations")
+        self.playstations = [str(i) for i in ids if i] if isinstance(ids, list) else []
+        self._console_on_at = -3600.0   # when one last said it was on
         self.remote_name = cfg.get("remote_name") or config.CLIENT_NAME
         self.token_file = os.path.join(config.DATA, f"samsung-{self.id}-token.txt")
         # Paired means the TV has said Allow once (a token is kept). Keys need it; the rest does not.
@@ -499,6 +508,14 @@ class SamsungTV:
         if not self.home_button or not self.is_on:
             return "off"
         now = time.monotonic()
+        if self._opening:
+            self._left_again = True   # it came up and was left at once: _open_couch stops
+            return "opening"
+        if now - self._opened_at < 60:
+            # Left within a minute of coming back by itself: whoever holds the remote wants to be
+            # elsewhere (an HDMI input, live TV). Once is a mistake, twice would be a fight.
+            self._note("couch-tv was left again right after it came back, left alone")
+            return "left again"
         if now - self._left_at < 5:
             return "again"
         self._left_at = now
@@ -580,7 +597,33 @@ class SamsungTV:
             return
         await self._open_couch(f"{self._package_of(watched)} closed")
 
+    async def _console_on(self):
+        """Is a PlayStation of this TV on? One that was on in the last 10 minutes and does not answer
+        now counts as on: not knowing must not take the screen from a game."""
+        if not self.playstations:
+            return False
+        on = await playstation.awake(self.playstations, self.ip)
+        now = time.monotonic()
+        if on:
+            self._console_on_at = now
+        elif on is False:
+            self._console_on_at = -3600.0
+        return on or (on is None and now - self._console_on_at < 600)
+
     async def _open_couch(self, why="TV came on"):
+        """Bring couch-tv up without being asked: one at a time, and never over a PlayStation."""
+        if self._opening:
+            return
+        self._opening, self._left_again = True, False
+        try:
+            if await self._console_on():
+                self._note(f"{why}, left alone (a PlayStation is on)")
+                return
+            await self._bring_up(why)
+        finally:
+            self._opening = False
+
+    async def _bring_up(self, why):
         """The hook's last step: nothing else is on screen, so open couch-tv. Just after a TV
         wakes or a Frame leaves Art Mode it can refuse the launch, or drop off the network for a
         moment. Seen on a 2021 Frame on 20 Nov 2026: one try failed with "not answering on the
@@ -589,6 +632,9 @@ class SamsungTV:
         for attempt in range(3):
             if attempt:
                 await asyncio.sleep(3)
+                if self._left_again:
+                    self._note(f"{why}, couch-tv came up and was left again, left alone")
+                    return
                 front = await self._front()
                 if front == self.app_id:
                     self._note(f"{why}, opened couch-tv (on screen after try {attempt})")
@@ -598,9 +644,13 @@ class SamsungTV:
                     return
             try:
                 how = await self._launch_tizen(self.app_id)
+                self._opened_at = time.monotonic()
                 for _ in range(4):   # a slow TV shows it 6 to 8 seconds after the call
                     await asyncio.sleep(1.5)
+                    if self._left_again:
+                        break
                     if await self._front() == self.app_id:
+                        self._opened_at = time.monotonic()
                         self._following = self.app_id   # _follow need not see it first
                         self._note(f"{why}, opened couch-tv ({how}{', try %d' % (attempt + 1) if attempt else ''}) "
                                    f"after {time.monotonic() - began:.0f} s")

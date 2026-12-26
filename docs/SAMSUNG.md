@@ -321,6 +321,16 @@ this off if you switch inputs with the remote a lot.
 This was written from the TV's documented behaviour and checked with simulated TVs
 (`tests/test_samsung_home_button.py`), not on a real Samsung yet: tell us how it goes on yours.
 
+### A PlayStation on this TV
+
+A Samsung does not say that an HDMI input is on screen, so from the bridge's side a game looks the same as
+Samsung's home. With the console's host id in this TV's entry (`"playstations": ["<host id>"]`), the bridge
+asks the PlayStation itself, over the home network, whether it is on, and never opens Couch TV by itself while
+it is (`bridge/playstation.py`). It only asks: it never wakes or controls the console.
+
+For any other input (another console, live TV), Couch TV can come back once. Leave it again within a minute
+and it stays away.
+
 ## How the hook works
 
 `bridge/samsung.py` asks the TV every 2 seconds, on its own network ports, which need no pairing:

@@ -205,6 +205,93 @@ class AppClosedTests(unittest.TestCase):
         self.assertEqual(self.tv.opened, [])
 
 
+class HdmiTests(unittest.TestCase):
+    """couch-tv must not take the screen from a game: on 26 Dec 2026 it kept pulling a TV off HDMI 1,
+    because the TV reports an HDMI input exactly as it reports Samsung's own home."""
+
+    def tv(self, console=None):
+        tv, _ = make()
+        del tv._open_couch
+        tv.ids = {tv.app_id: "home", NETFLIX: "netflix"}
+        tv.playstations = ["AB12"] if console is not None else []
+        self.answer, self.launched, self.front = console, [], None
+
+        async def launch(tid, meta=""):
+            self.launched.append(tid)
+            self.front = tid
+            return "rest"
+
+        async def front():
+            return self.front
+
+        async def ask(ids, near):
+            return None if self.answer == "silent" else self.answer
+        tv._launch_tizen, tv._front = launch, front
+        self.ask = ask
+        return tv
+
+    def go(self, coro):
+        async def nosleep(_):
+            return None
+        with patch.object(samsung.asyncio, "sleep", nosleep), patch.object(samsung.playstation, "awake", self.ask):
+            return asyncio.run(coro)
+
+    def test_a_playstation_that_is_on_is_left_alone(self):
+        for way in ("left_app", "_hook"):
+            tv = self.tv(console=True)
+            self.go(getattr(tv, way)())
+            self.assertEqual(self.launched, [], way)
+
+    def test_a_playstation_in_rest_mode_changes_nothing(self):
+        tv = self.tv(console=False)
+        self.go(tv.left_app())
+        self.assertEqual(self.launched, [tv.app_id])
+
+    def test_a_silent_playstation_counts_as_on_only_after_it_was(self):
+        tv = self.tv(console="silent")
+        self.go(tv._open_couch("test"))
+        self.assertEqual(len(self.launched), 1)
+        tv = self.tv(console=True)
+        self.go(tv._open_couch("test"))
+        self.answer = "silent"
+        self.go(tv._open_couch("test"))
+        self.assertEqual(self.launched, [])
+
+    def test_leaving_again_right_after_it_came_back_is_respected(self):
+        tv = self.tv()
+        self.go(tv.left_app())
+        self.assertEqual(len(self.launched), 1)
+        self.front, tv._left_at = None, -60.0     # Source, HDMI again
+        self.assertEqual(self.go(tv.left_app()), "left again")
+        self.assertEqual(len(self.launched), 1)
+
+    def test_leaving_while_it_is_still_opening_stops_it(self):
+        tv = self.tv()
+
+        async def launch(tid, meta=""):
+            self.launched.append(tid)
+            self.assertEqual(await tv.left_app(), "opening")   # up and left before it was seen
+            return "rest"
+        tv._launch_tizen = launch
+        self.go(tv._open_couch("Home pressed"))
+        self.assertEqual(len(self.launched), 1)
+
+    def test_one_at_a_time(self):
+        tv, pause = self.tv(), asyncio.sleep
+
+        async def launch(tid, meta=""):
+            self.launched.append(tid)
+            await pause(0.01)
+            self.front = tid
+            return "rest"
+        tv._launch_tizen = launch
+
+        async def both():
+            await asyncio.gather(tv._open_couch("a"), tv._open_couch("b"))
+        self.go(both())
+        self.assertEqual(len(self.launched), 1)
+
+
 class SlowTVTests(unittest.TestCase):
     """A 2020 TV (Tizen 5.5) takes over a second for each read and does them one at a time."""
 
