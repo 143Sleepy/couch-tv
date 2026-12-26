@@ -80,5 +80,88 @@ class HomeButtonTests(unittest.TestCase):
         self.assertEqual(tv.opened, ["Home pressed"])
 
 
+NETFLIX, YOUTUBE = "3201907018807", "111299001912"
+
+
+class AppClosedTests(unittest.TestCase):
+    """couch-tv comes back when the app opened after it closes to Samsung's home (_follow)."""
+
+    def setUp(self):
+        self.tv, self.ns = make()
+        self.tv.ids = {self.tv.app_id: "home", NETFLIX: "netflix", YOUTUBE: "youtube"}
+        self.on_screen, self.silent = self.tv.app_id, False
+
+        async def state(tid):
+            return None if self.silent else {"id": tid, "visible": tid == self.on_screen}
+        self.tv._app_state = state
+
+    def steps(self, n=1):
+        async def go():
+            for _ in range(n):
+                await self.tv._follow()
+        with patch.object(samsung.asyncio, "sleep", self.ns):
+            asyncio.run(go())
+
+    def show(self, what, n=2):
+        self.on_screen = what
+        self.steps(n)
+
+    def test_app_closed_brings_couch_tv_back(self):
+        self.show(self.tv.app_id)
+        self.show(None)                 # Netflix is loading
+        self.assertEqual(self.tv.opened, [])
+        self.show(NETFLIX, 5)
+        self.assertEqual(self.tv.opened, [])
+        self.show(None, 1)
+        self.assertEqual(len(self.tv.opened), 1)
+        self.show(self.tv.app_id)
+        self.assertEqual(len(self.tv.opened), 1)
+
+    def test_one_app_to_another_is_left_alone(self):
+        self.show(self.tv.app_id)
+        self.show(NETFLIX)
+        self.show(YOUTUBE, 3)
+        self.assertEqual(self.tv.opened, [])
+        self.show(None, 1)
+        self.assertEqual(len(self.tv.opened), 1)
+
+    def test_no_answer_is_not_a_closed_app(self):
+        self.show(self.tv.app_id)
+        self.show(NETFLIX)
+        self.silent = True
+        self.steps(5)
+        self.silent = False
+        self.steps(2)
+        self.assertEqual(self.tv.opened, [])
+
+    def test_app_the_bridge_is_opening_is_waited_for(self):
+        self.show(self.tv.app_id)
+        self.show(NETFLIX)
+        self.tv._launch_until = samsung.time.monotonic() + 60
+        self.show(None, 3)
+        self.assertEqual(self.tv.opened, [])
+        self.show(YOUTUBE)
+        self.assertEqual(self.tv.opened, [])
+
+    def test_unknown_app_or_input_after_couch_tv_is_left_alone(self):
+        self.show(self.tv.app_id)
+        self.show(None, 5)
+        self.assertEqual(self.tv.opened, [])
+
+    def test_phone_key_that_leaves_is_respected(self):
+        self.show(self.tv.app_id)
+        self.show(NETFLIX)
+        self.tv._left_ok_until = samsung.time.monotonic() + 15
+        self.show(None, 3)
+        self.assertEqual(self.tv.opened, [])
+
+    def test_off_by_default(self):
+        self.tv.home_button = False
+        self.show(self.tv.app_id)
+        self.show(NETFLIX)
+        self.show(None, 3)
+        self.assertEqual(self.tv.opened, [])
+
+
 if __name__ == "__main__":
     unittest.main()

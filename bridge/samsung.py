@@ -125,6 +125,11 @@ class SamsungTV:
         self.home_button = cfg.get("home_button") is True
         self._left_at = -60.0
         self._left_ok_until = 0.0   # a key sent from the phone that leaves couch-tv on purpose
+        # With home_button, _follow keeps an eye on one app at a time: couch-tv, then the app opened
+        # after it, so couch-tv comes back when that app closes to Samsung's home.
+        self._following = None      # the Tizen id being watched, None for none
+        self._seek_until = 0.0      # couch-tv just gave way: look for the app that took over until then
+        self._launch_until = 0.0    # the bridge just opened an app: an empty screen is it loading
         self.remote_name = cfg.get("remote_name") or config.CLIENT_NAME
         self.token_file = os.path.join(config.DATA, f"samsung-{self.id}-token.txt")
         # Paired means the TV has said Allow once (a token is kept). Keys need it; the rest does not.
@@ -430,6 +435,7 @@ class SamsungTV:
                 after = (self.connected, self.power, self.art_mode, self.visible, self._vol.get("level"), self._vol.get("muted"))
                 if after != before:
                     self._changed()
+                await self._follow()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -486,6 +492,58 @@ class SamsungTV:
             return "app"
         await self._open_couch("Home pressed")
         return "reopened"
+
+    async def _front_sure(self):
+        """(sure, id): like _front, but a read that failed counts as not knowing, never as "nothing is
+        on screen". A slow TV misses reads, and couch-tv must not open over a show for that."""
+        ids = list(self.ids) or [self.app_id]
+        results = await asyncio.gather(*(self._app_state(t) for t in ids))
+        front = next((t for t, r in zip(ids, results) if r and r.get("visible")), None)
+        return bool(front) or all(r is not None for r in results), front
+
+    async def _follow(self):
+        """One step, every 2 seconds, of bringing couch-tv back when an app closes ("home_button").
+        The couch-tv app cannot tell the bridge about this: it is already in the background when
+        the app it opened closes. Reads one app per step (never all of them on a timer, #53) and
+        all of them only at a change. An app the bridge does not know is left alone."""
+        if not self.home_button or not self.is_on:
+            self._following, self._seek_until = None, 0.0
+            return
+        now = time.monotonic()
+        if self._following is None and now < self._seek_until:
+            _, front = await self._front_sure()
+            if front:
+                self._following, self._seek_until = front, 0.0
+            return
+        watched = self._following or self.app_id
+        state = await self._app_state(watched)
+        if state is None:
+            return   # no answer: not a sign that it closed
+        if state.get("visible"):
+            self._following = watched
+            return
+        if self._following is None:
+            return   # couch-tv was not on screen before either
+        self._following = None
+        if watched == self.app_id:
+            self._seek_until = now + 20   # an app is opening, or Home was pressed (left_app has that)
+            return
+        # An app closed. Twice nothing on screen, so that one app giving way to another is not it.
+        for _ in range(2):
+            await asyncio.sleep(1.2)
+            sure, front = await self._front_sure()
+            if front:
+                self._following = front
+                return
+            if not sure or time.monotonic() < self._launch_until:
+                self._following = watched   # look again at the next step
+                return
+        if time.monotonic() < self._left_ok_until:
+            self._note(f"{self._package_of(watched)} closed, left alone (a phone key sent the TV away)")
+            return
+        if not self.is_on:
+            return
+        await self._open_couch(f"{self._package_of(watched)} closed")
 
     async def _open_couch(self, why="TV came on"):
         """The hook's last step: nothing else is on screen, so open couch-tv. Just after a TV
@@ -679,6 +737,8 @@ class SamsungTV:
         the remote's ed.apps.launch was ignored, for store apps and sideloaded ones alike, while
         the same TV took keys on that channel. The remote call stays as the fallback."""
         self.quiet_until = time.monotonic() + 20
+        if tizen_id != self.app_id:
+            self._launch_until = time.monotonic() + 12
         # Retry: just after the TV comes on, the first call can fail with "Server disconnected"
         # (a kept-alive connection from before standby, or the REST server still starting).
         for attempt in range(3):
@@ -698,6 +758,7 @@ class SamsungTV:
         return "remote"
 
     async def _dial(self, name, body):
+        self._launch_until = time.monotonic() + 12
         s = await self._http()
         headers = {"Content-Type": "text/plain; charset=utf-8"}
         if name == "YouTube":
