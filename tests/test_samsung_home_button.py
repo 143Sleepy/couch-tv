@@ -143,6 +143,23 @@ class AppClosedTests(unittest.TestCase):
         self.show(YOUTUBE)
         self.assertEqual(self.tv.opened, [])
 
+    def test_a_video_opened_over_samsungs_home_is_watched(self):
+        """A YouTube link goes through DIAL, not _launch_tizen."""
+        class Created:
+            status = 201
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+
+        async def http():
+            return type("S", (), {"post": lambda *a, **k: Created()})()
+        self.tv._http = http
+        self.on_screen = None
+        asyncio.run(self.tv._dial("YouTube", "v=abc"))
+        self.show(YOUTUBE)
+        self.tv._launch_until = samsung.time.monotonic() - 1
+        self.show(None, 1)
+        self.assertEqual(len(self.tv.opened), 1)
+
     def test_unknown_app_or_input_after_couch_tv_is_left_alone(self):
         self.show(self.tv.app_id)
         self.show(None, 5)

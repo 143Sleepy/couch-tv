@@ -801,6 +801,8 @@ class SamsungTV:
 
     async def _dial(self, name, body):
         self._launch_until = time.monotonic() + 12
+        if self._following is None:
+            self._seek_until = time.monotonic() + 30   # as _launch_tizen: watch it once it shows
         s = await self._http()
         headers = {"Content-Type": "text/plain; charset=utf-8"}
         if name == "YouTube":
