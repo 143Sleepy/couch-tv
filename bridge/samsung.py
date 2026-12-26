@@ -511,7 +511,10 @@ class SamsungTV:
         """The couch-tv app says it was sent to the background without opening anything itself: the
         Home button (or Source, Exit, an input). If nothing else is on screen afterwards, it was
         Samsung's own home, so put couch-tv back."""
-        if not self.home_button or not self.is_on:
+        if not self.home_button:
+            return "off"
+        if not self.is_on:
+            self._note("couch-tv was left, but the TV " + ("is off" if self.is_on is False else "did not say it is on"))
             return "off"
         now = time.monotonic()
         if self._opening:
@@ -526,14 +529,22 @@ class SamsungTV:
             return "again"
         self._left_at = now
         if now < self._launch_until:
-            return "launch"   # the bridge is opening another app, which a slow TV does not show yet
+            self._note("couch-tv was left for an app the bridge is opening")
+            return "launch"   # a slow TV does not show the app yet
         if now < self._left_ok_until:
             self._note("Home pressed, left alone (a phone key sent the TV away)")
             return "phone"
-        await asyncio.sleep(1.2)   # let the TV show whatever it is going to
-        front = await self._front()
-        if front == self.app_id:
+        for _ in range(4):   # a slow TV can call couch-tv visible for a while after its page was hidden
+            await asyncio.sleep(1.2)   # let the TV show whatever it is going to
+            front = await self._front()
+            if front != self.app_id:
+                break
+        else:
+            self._note("Home pressed, but the TV still shows couch-tv, left alone")
             return "open"
+        if self.is_on is False:
+            self._note("couch-tv was left because the TV went off")
+            return "off"
         if front:
             self._note(f"Home pressed, {self._package_of(front)} is on screen, left alone")
             return "app"

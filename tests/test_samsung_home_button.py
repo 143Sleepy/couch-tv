@@ -49,6 +49,35 @@ class HomeButtonTests(unittest.TestCase):
         self.assertEqual(run(tv, ns), "reopened")
         self.assertEqual(tv.opened, ["Home pressed"])
 
+    def test_a_slow_tv_that_still_says_visible_is_asked_again(self):
+        tv, ns = make()
+        said = [tv.app_id, tv.app_id, None]
+
+        async def _front():
+            return said.pop(0)
+        tv._front = _front
+        self.assertEqual(run(tv, ns), "reopened")
+        self.assertEqual(tv.opened, ["Home pressed"])
+
+    def test_couch_tv_still_on_screen_is_left_alone(self):
+        tv, ns = make()
+
+        async def _front():
+            return tv.app_id
+        tv._front = _front
+        self.assertEqual(run(tv, ns), "open")
+        self.assertEqual(tv.opened, [])
+
+    def test_a_tv_going_off_is_not_opened_again(self):
+        tv, ns = make()
+
+        async def _front():
+            tv.connected, tv.power = False, "standby"
+            return None
+        tv._front = _front
+        self.assertEqual(run(tv, ns), "off")
+        self.assertEqual(tv.opened, [])
+
     def test_off_by_default(self):
         tv, ns = make(home_button=False)
         self.assertEqual(run(tv, ns), "off")
