@@ -52,7 +52,7 @@ VISIBLE_FRESH = 30
 GONE_MEANS_OFF = 120
 
 # Keys sent from the phone that take the TV away from couch-tv on purpose.
-CONSOLE_SETTLE = 12   # seconds a PlayStation gets to say it is on after the TV left couch-tv
+CONSOLE_SETTLE = 12   # seconds a PlayStation gets to say it is on before couch-tv opens by itself
 LEAVE_KEYS = {"KEY_HOME", "KEY_SOURCE", "KEY_TV", "KEY_HDMI", "KEY_EXIT", "KEY_MENU", "KEY_TOOLS",
               "KEY_CH_LIST", "KEY_GUIDE", "KEY_POWER"}
 
@@ -537,7 +537,7 @@ class SamsungTV:
         if front:
             self._note(f"Home pressed, {self._package_of(front)} is on screen, left alone")
             return "app"
-        await self._open_couch("Home pressed", settle=CONSOLE_SETTLE)
+        await self._open_couch("Home pressed")
         return "reopened"
 
     async def _front_sure(self, skip=None):
@@ -616,15 +616,15 @@ class SamsungTV:
             self._console_on_at = -3600.0
         return on or (on is None and now - self._console_on_at < 600)
 
-    async def _open_couch(self, why="TV came on", settle=0):
+    async def _open_couch(self, why="TV came on"):
         """Bring couch-tv up without being asked: one at a time, and never over a PlayStation.
-        settle: seconds to keep asking first. The PS button switches the TV to HDMI at once, while
-        the console can still say rest mode, or nothing, as it starts."""
+        With a PlayStation it keeps asking for CONSOLE_SETTLE seconds first. The PS button switches the
+        TV to HDMI (or on) at once, while the console can still say rest mode, or nothing, as it starts."""
         if self._opening:
             return
         self._opening, self._left_again = True, False
         try:
-            until = time.monotonic() + settle
+            until = time.monotonic() + CONSOLE_SETTLE
             while True:
                 if await self._console_on():
                     self._note(f"{why}, left alone (a PlayStation is on)")
@@ -637,6 +637,9 @@ class SamsungTV:
                 if front:
                     self._note(f"{why}, {self._package_of(front)} is on screen, left alone")
                     return
+            if self._left_again:
+                self._note(f"{why}, couch-tv was opened and left meanwhile, left alone")
+                return
             await self._bring_up(why)
         finally:
             self._opening = False

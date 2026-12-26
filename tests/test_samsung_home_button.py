@@ -28,7 +28,7 @@ def make(home_button=True, front=None, on=True):
     async def _front():
         return front
 
-    async def _open_couch(why="TV came on", settle=0):
+    async def _open_couch(why="TV came on"):
         opened.append(why)
     tv._front, tv._open_couch = _front, _open_couch
 
@@ -264,7 +264,19 @@ class HdmiTests(unittest.TestCase):
             asked.append(1)
             return len(asked) >= 3      # rest mode twice, then on
         self.ask = ask
-        self.go(tv.left_app())
+        for way in (tv.left_app, tv._hook, lambda: tv._open_couch("Netflix closed")):
+            asked.clear()
+            self.go(way())
+            self.assertEqual(self.launched, [])
+
+    def test_leaving_again_while_the_console_is_asked_stops_it(self):
+        tv = self.tv(console=False)
+
+        async def ask(ids, near):
+            await tv.left_app()     # the person opened couch-tv and left it for HDMI meanwhile
+            return False
+        self.ask = ask
+        self.go(tv._open_couch("test"))
         self.assertEqual(self.launched, [])
 
     def test_an_app_opened_while_asking_is_left_alone(self):
